@@ -558,8 +558,15 @@ async def _refresh_warp_state() -> None:
 async def handle_health(request: web.Request) -> web.Response:
     # Never launches or touches the browser: the healthcheck must stay cheap
     # and independent of solver state (that caused restart loops previously).
+    from . import solver as _s
     proxy_url, proxy_kind = _challenge_proxy()
-    body = {"status": "ok", "warp": _warp_state, **_stats}
+    browser_ready = bool(_s._pool and _s._pool.browser and not _s._pool.stopped)
+    body = {
+        "status": "ok",
+        "warp": _warp_state,
+        "browser_ready": browser_ready,
+        **_stats,
+    }
     if proxy_url:
         body.update(mode=proxy_kind, proxy_url=proxy_url)
     else:
@@ -624,22 +631,34 @@ async def on_startup(app):
     await _refresh_warp_state()
     app["housekeeping_task"] = asyncio.ensure_future(_housekeeping_loop())
 
-    proxy_url, proxy_kind = _challenge_proxy()
-    # Always warm the browser at startup — /solve still routes through
-    # Camoufox even when a challenge proxy is configured. Lazy-loading the
-    # browser meant the first /solve paid a ~30s cold-start tax.
-    pool = await get_pool(MAX_WORKERS)
-    if proxy_url:
-        print(f"[solver] {proxy_kind} delegation enabled ({proxy_url}); browser warm, "
-              f"MAX_WORKERS={pool.max_concurrent}", flush=True)
-    else:
-        print(f"[solver] browser warm, MAX_WORKERS={pool.max_concurrent}", flush=True)
+    # Warm the browser in the background so the HTTP server can bind and
+    # answer /health immediately. Railway (and most PaaS) probe the port
+    # within a few seconds of process start; blocking on Camoufox launch
+    # (~10-30s) causes "Application failed to respond" 502s.
+    async def _warm_browser():
+        try:
+            proxy_url, proxy_kind = _challenge_proxy()
+            pool = await get_pool(MAX_WORKERS)
+            if proxy_url:
+                print(f"[solver] {proxy_kind} delegation enabled ({proxy_url}); "
+                      f"browser warm, MAX_WORKERS={pool.max_concurrent}", flush=True)
+            else:
+                print(f"[solver] browser warm, MAX_WORKERS={pool.max_concurrent}", flush=True)
+        except Exception:
+            log.exception("background browser warm-up failed")
+
+    app["warm_task"] = asyncio.ensure_future(_warm_browser())
 
 
 async def on_cleanup(app):
-    task = app.get("housekeeping_task")
-    if task:
-        task.cancel()
+    for key in ("housekeeping_task", "warm_task"):
+        task = app.get(key)
+        if task and not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
     db.save_stats(_persisted_stats())   # final flush
     db.close()
     from . import solver as _s
